@@ -50,6 +50,7 @@ from .journal import (
     PIN_CREATE,
     PIN_RELEASE,
     PUBLISH_BEGIN,
+    PUBLISH_COMMIT,
     PUBLISH_DONE,
     PUT_BEGIN,
     PUT_DONE,
@@ -343,6 +344,10 @@ class Cache:
                 if job is not None:
                     job["state"] = "publishing"
                     job["publish"] = p
+            elif op == PUBLISH_COMMIT:
+                # 原子提交点：整条事务（完整新组 + 全部选中回收）一次性
+                # 作用到重放状态。文件系统的滞后由 _reconcile 幂等收敛。
+                Cache._apply_commit_state(st, p)
             elif op == PUBLISH_DONE:
                 st["published"][p["key"]] = {
                     "dir_rel": p["dir_rel"],
@@ -395,6 +400,43 @@ class Cache:
                         pin["lease_until"] = p["until"]
         return st
 
+    @staticmethod
+    def _apply_commit_state(st: Dict[str, Any], txn: Dict[str, Any]) -> None:
+        """把一个已提交的发布事务原子应用到状态字典。
+
+        事务载荷 ``txn`` 由 :meth:`Cache.publish` 在提交点写入日志，包含：
+
+        * ``dir_rel/size/manifest``：完整新组的最终位置与清单；
+        * ``moves``：本次选中的全部整组回收（LRU 候选 + 同键旧组替换），
+          每项含 ``key/from_rel/to_rel/trash_id/size/evicted_at``。
+
+        应用顺序必须是“先全部回收（含同键旧组移出 published），再放新组”，
+        这样同键替换不会被自己的回收动作删掉。固定指针随被移动的组跟随到
+        trash，已打开旧组的读者据此继续读完。
+        """
+        key = txn["key"]
+        for mv in txn.get("moves", []):
+            st["published"].pop(mv["key"], None)
+            st["trash"][mv["trash_id"]] = {
+                "dir_rel": mv["to_rel"],
+                "size": mv["size"],
+                "orig_key": mv["key"],
+                "evicted_at": mv["evicted_at"],
+            }
+            for pin in st["pins"].values():
+                if pin["key"] == mv["key"]:
+                    pin["group_dir_rel"] = mv["to_rel"]
+        st["published"][key] = {
+            "dir_rel": txn["dir_rel"],
+            "size": txn["size"],
+            "manifest": txn["manifest"],
+        }
+        job = st["jobs"].get(txn["job_id"])
+        if job is not None:
+            job["state"] = "publishing"
+            job["commit"] = txn
+            job["publish"] = txn
+
     def _abs(self, rel: str) -> str:
         return os.path.join(self.root, rel)
 
@@ -419,9 +461,19 @@ class Cache:
                 self._release_pin_locked(pin_id)
                 report["dead_pins_released"].append(pin_id)
 
-        # 2) 暂存作业：租约过期的作业清理/发布收尾，存活作业清理半截写入
+        # 2) 暂存作业 / 发布事务：
+        #    - 带 PUBLISH_COMMIT 的发布事务：提交点已落日志，结果唯一确定为
+        #      “完整新组 + 全部回收”，持有全局锁时不存在仍在执行的发布者
+        #      （活进程持锁，本临界区根本进不来），因此无需等租约，直接把
+        #      文件系统幂等收敛到该结果并补 PUBLISH_DONE；
+        #    - 仅 PUBLISH_BEGIN（提交点前/撕裂）的旧路径：按租约与目录探测
+        #      前滚或回滚；
+        #    - 普通暂存作业：租约过期清理，存活作业清理半截写入。
         for job_id, job in list(st["jobs"].items()):
             stage_dir = self._abs(job["stage_dir_rel"])
+            if job["state"] == "publishing" and job.get("commit"):
+                self._converge_committed_txn(job_id, job, job["commit"], report)
+                continue
             if not self._lease_live(job, now):
                 if job["state"] == "publishing":
                     self._resolve_crashed_publish(job_id, job, report)
@@ -465,11 +517,124 @@ class Cache:
                     report["leftover_removed"].append(os.path.join("trash", name))
 
         # 5) 重算额度口径（暂存 + 已发布 + 待清理，全部计入总额度）
-        total = sum(j["size"] for j in st["jobs"].values())
+        total = sum(self._job_bytes(j) for j in st["jobs"].values())
         total += sum(e["size"] for e in st["published"].values())
         total += sum(e["size"] for e in st["trash"].values())
         st["total_used"] = total
         return report
+
+    def _converge_pending_committed(self) -> None:
+        """在已持全局锁的操作入口，收敛所有“已提交但未收尾”的发布事务。
+
+        正常流程中 ``Cache.open`` 的恢复已经做过这件事；这里再兜底，覆盖
+        长生命周期会话内、其他进程崩溃后本会话直接发起发布/读取的顺序。
+        """
+        report = {
+            "dead_jobs_cleaned": [],
+            "publishing_resolved": [],
+            "dead_pins_released": [],
+            "leftover_removed": [],
+            "trash_purged_missing": [],
+        }
+        for job_id, job in list(self.state["jobs"].items()):
+            if job["state"] == "publishing" and job.get("commit"):
+                self._converge_committed_txn(
+                    job_id, job, job["commit"], report
+                )
+
+    def _sync_pin_marker(self, key: str, group_dir_rel: str) -> None:
+        """让 pins/<id>.json 标记与日志重建出的固定指针保持一致。
+
+        核心读取路径以日志/状态为准（GroupReader 每次解析都重新刷新状态），
+        这里同步落盘标记只是保证运维对账与外部观察到的指针一致。
+        """
+        for pin_id, pin in self.state["pins"].items():
+            if pin["key"] != key or pin.get("group_dir_rel") != group_dir_rel:
+                continue
+            pin_file = os.path.join(self.root, "pins", f"{pin_id}.json")
+            if os.path.isfile(pin_file):
+                atomic_write_json(pin_file, pin)
+
+    def _converge_committed_txn(self, job_id: str, job: Dict[str, Any],
+                                txn: Dict[str, Any],
+                                report: Dict[str, Any]) -> None:
+        """把一个已提交发布事务的文件系统幂等收敛到提交时确定的结果 B。
+
+        无论进程死在“提交日志后、任一 rename 前 / 部分回收后 / 旧组搬走后 /
+        新组改名后”，本方法都只做可重入的 rename 补齐，最后恰好追加一条
+        PUBLISH_DONE；反复恢复不会重复移动、重复记账。
+
+         fencing：若同键已有另一个更新的成功发布拥有 ``published[key]``
+        （其 manifest.job_id 不同），本陈旧事务绝不能覆盖它；只补齐自己
+        计划内的回收，然后用 JOB_ABANDON 关闭自己的作业记录。
+        """
+        key = txn["key"]
+        new_rel = txn["dir_rel"]
+        new_dir = self._abs(new_rel)
+        stage_dir = self._abs(job["stage_dir_rel"])
+
+        owner = self.state["published"].get(key)
+        superseded = (
+            owner is not None
+            and owner.get("dir_rel") != new_rel
+            and owner.get("manifest", {}).get("job_id") != job_id
+        )
+
+        # 1) 补齐本次选中的全部整组回收（每个移动是一次原子 rename；
+        #    目标已存在说明上一次恢复/发布已完成，直接跳过）。
+        for mv in txn.get("moves", []):
+            src = self._abs(mv["from_rel"])
+            dst = self._abs(mv["to_rel"])
+            if os.path.isdir(dst):
+                pass
+            elif os.path.exists(src):
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                os.replace(src, dst)
+            self._sync_pin_marker(mv["key"], mv["to_rel"])
+
+        # 2) 补齐完整新组的目录级原子改名（清单已在暂存目录内）。
+        new_in_place = os.path.isfile(os.path.join(new_dir, "manifest.json"))
+        if not new_in_place and os.path.isfile(
+            os.path.join(stage_dir, "manifest.json")
+        ):
+            os.makedirs(os.path.dirname(new_dir), exist_ok=True)
+            os.replace(stage_dir, new_dir)
+            new_in_place = True
+
+        # 3) 同键已被更新的成功发布占据：不覆盖、不回滚别人的结果。
+        if superseded:
+            remove_path(stage_dir)
+            self.state["jobs"].pop(job_id, None)
+            self.state["total_used"] = self._current_total()
+            self.journal.append(JOB_ABANDON, {"job_id": job_id})
+            report["publishing_resolved"].append(
+                {"job_id": job_id, "key": key, "outcome": "superseded"}
+            )
+            return
+
+        # 4) 正常前滚收尾：状态与提交记录一致，关闭作业并写提交完成记录。
+        remove_path(stage_dir)  # 改名成功后已不存在；残留空目录/半成品兜底
+        self.state["published"][key] = {
+            "dir_rel": new_rel,
+            "size": txn["size"],
+            "manifest": txn["manifest"],
+        }
+        self.state["jobs"].pop(job_id, None)
+        self.state["total_used"] = self._current_total()
+        self.journal.append(
+            PUBLISH_DONE,
+            {
+                "job_id": job_id,
+                "key": key,
+                "dir_rel": new_rel,
+                "size": txn["size"],
+                "manifest": txn["manifest"],
+            },
+        )
+        report["publishing_resolved"].append(
+            {"job_id": job_id, "key": key, "outcome": "rolled_forward",
+             "recovered": True}
+        )
 
     def _resolve_crashed_publish(self, job_id: str, job: Dict[str, Any],
                                  report: Dict[str, Any]) -> None:
@@ -507,32 +672,11 @@ class Cache:
                 {"job_id": job_id, "key": key, "outcome": "rolled_forward"}
             )
         else:
-            # 回滚：新组未就位，恢复旧组、清理暂存
-            trash_entry = self._find_trash_of(old_rel) if old_rel else None
-            if trash_entry is not None:
-                tid, entry = trash_entry
-                os.makedirs(os.path.dirname(old_dir), exist_ok=True)
-                os.replace(self._abs(entry["dir_rel"]), old_dir)
-                self.state["trash"].pop(tid, None)
-                self.state["published"][key] = {
-                    "dir_rel": old_rel,
-                    "size": entry["size"],
-                    "manifest": read_json(
-                        os.path.join(old_dir, "manifest.json")
-                    ),
-                }
-                self.journal.append(
-                    EVICT,
-                    {
-                        "key": key,
-                        "trash_id": tid,
-                        "dir_rel": entry["dir_rel"],
-                        "size": entry["size"],
-                        "orig_key": key,
-                        "evicted_at": entry["evicted_at"],
-                        "rollback": True,
-                    },
-                )
+            # 回滚：新组未就位，恢复旧组（若已被搬走）、清理暂存。
+            # 注意旧组被搬走后其状态条目 dir_rel 是 trash/<id>，而
+            # info["old_dir_rel"] 是原 published 路径，不能直接相等匹配；
+            # 用“原路径是否仍在 + 该键最近回收的 trash 组”兜底定位。
+            self._restore_legacy_old_group(key, old_rel)
             remove_path(new_dir)
             remove_path(stage_dir)
             self.state["jobs"].pop(job_id, None)
@@ -541,6 +685,44 @@ class Cache:
             report["publishing_resolved"].append(
                 {"job_id": job_id, "key": key, "outcome": "rolled_back"}
             )
+
+    def _restore_legacy_old_group(self, key: str,
+                                  old_rel: Optional[str]) -> None:
+        """旧协议回滚时把同键旧组恢复到原 published 路径（幂等）。"""
+        if not old_rel:
+            return
+        old_dir = self._abs(old_rel)
+        if os.path.isfile(os.path.join(old_dir, "manifest.json")):
+            return  # 旧组仍在原位，完整旧状态未被破坏
+        candidates = [
+            (tid, entry)
+            for tid, entry in self.state["trash"].items()
+            if entry.get("orig_key") == key
+            and os.path.isdir(self._abs(entry["dir_rel"]))
+        ]
+        if not candidates:
+            return  # 旧组不在 trash（可能已被外部清理），无东西可恢复
+        tid, entry = max(candidates, key=lambda kv: kv[1].get("evicted_at", 0))
+        os.makedirs(os.path.dirname(old_dir), exist_ok=True)
+        os.replace(self._abs(entry["dir_rel"]), old_dir)
+        self.state["trash"].pop(tid, None)
+        self.state["published"][key] = {
+            "dir_rel": old_rel,
+            "size": entry["size"],
+            "manifest": read_json(os.path.join(old_dir, "manifest.json")),
+        }
+        self.journal.append(
+            EVICT,
+            {
+                "key": key,
+                "trash_id": tid,
+                "dir_rel": entry["dir_rel"],
+                "size": entry["size"],
+                "orig_key": key,
+                "evicted_at": entry["evicted_at"],
+                "rollback": True,
+            },
+        )
 
     def _find_trash_of(self, dir_rel: Optional[str]):
         if not dir_rel:
@@ -675,6 +857,8 @@ class Cache:
     def publish(self, job_id: str) -> Dict[str, Any]:
         """整组发布。空间不足时不动任何现有结果并抛 :class:`QuotaExceeded`。"""
         with self._locked():
+            # 兜底收敛其他进程崩溃后遗留的已提交事务（正常 open 恢复已做过）
+            self._converge_pending_committed()
             job = self._require_job(job_id)
             self._renew_job(job_id, job)
             if job["state"] != "staging":
@@ -723,19 +907,7 @@ class Cache:
             dir_rel = os.path.join("published", group_name)
             new_dir = self._abs(dir_rel)
 
-            self.journal.append(
-                PUBLISH_BEGIN,
-                {
-                    "job_id": job_id,
-                    "key": key,
-                    "size": size,
-                    "dir_rel": dir_rel,
-                    "old_dir_rel": old["dir_rel"] if old else None,
-                    "manifest": manifest,
-                },
-            )
-            job["state"] = "publishing"
-            job["publish"] = {
+            begin_payload = {
                 "job_id": job_id,
                 "key": key,
                 "size": size,
@@ -743,26 +915,82 @@ class Cache:
                 "old_dir_rel": old["dir_rel"] if old else None,
                 "manifest": manifest,
             }
+            self.journal.append(PUBLISH_BEGIN, begin_payload)
+            job["state"] = "publishing"
+            job["publish"] = begin_payload
 
-            self._crash_hook("before_rename")
+            # 提交点之前的崩溃钩子：此刻尚未做任何文件系统移动，恢复走
+            # 回滚/清理，完整旧状态原样保留（T8 场景 A 依赖此点）。
+            self._crash_hook("before_rename", "before_commit", "before_move")
 
-            # ---- 按 LRU 顺序整组回收（同键旧版本最后处理）----
+            # ---- 构造本次事务的完整回收计划（预分配 trash id/路径）----
+            moves: List[Dict[str, Any]] = []
+            evicted_at = time.time()
             for cand in evict_plan:
-                self._move_to_trash(cand, self.state["published"][cand])
+                entry = self.state["published"][cand]
+                trash_id = uuid.uuid4().hex
+                moves.append({
+                    "kind": "evict",
+                    "key": cand,
+                    "from_rel": entry["dir_rel"],
+                    "trash_id": trash_id,
+                    "to_rel": os.path.join("trash", trash_id),
+                    "size": entry["size"],
+                    "evicted_at": evicted_at,
+                })
+            old_move: Optional[Dict[str, Any]] = None
             if old is not None and os.path.isdir(self._abs(old["dir_rel"])):
-                self._move_to_trash(key, old)
+                trash_id = uuid.uuid4().hex
+                old_move = {
+                    "kind": "replace_old",
+                    "key": key,
+                    "from_rel": old["dir_rel"],
+                    "trash_id": trash_id,
+                    "to_rel": os.path.join("trash", trash_id),
+                    "size": old["size"],
+                    "evicted_at": evicted_at,
+                }
+                moves.append(old_move)
+
+            # ---- 原子提交点：完整新组 + 全部回收一次性入日志 ----
+            txn: Dict[str, Any] = {
+                "job_id": job_id,
+                "key": key,
+                "size": size,
+                "dir_rel": dir_rel,
+                "stage_dir_rel": job["stage_dir_rel"],
+                "manifest": manifest,
+                "moves": moves,
+            }
+            self.journal.append(PUBLISH_COMMIT, txn)
+            # 逻辑状态立即切换到结果 B（与其他进程重放该记录完全一致）；
+            # 文件系统随后按同一计划收敛，崩溃后恢复做同样的幂等补齐。
+            Cache._apply_commit_state(self.state, txn)
+            self._crash_hook("after_commit", "commit_done")
+
+            # ---- 按计划执行文件系统移动：LRU 回收在前，同键旧组最后 ----
+            for mv in moves:
+                if mv["kind"] == "evict":
+                    self._execute_txn_move(mv)
+            if old_move is not None:
+                self._execute_txn_move(old_move)
+                # 标题场景：旧组（含可能正被读取固定的旧组）已搬进 trash，
+                # 新组尚未改名；此时被强杀，恢复必须确定性前滚到完整结果 B。
+                self._crash_hook(
+                    "after_old_move", "after_old_moved",
+                    "after_move_old", "old_group_moved",
+                    "after_replace_old",
+                )
 
             os.makedirs(os.path.dirname(new_dir), exist_ok=True)
             os.replace(stage_dir, new_dir)
 
-            # 新组已就位但提交日志未写：在这里被 SIGKILL，恢复时确定性前滚
-            self._crash_hook("after_rename")
+            # 新组已就位、PUBLISH_DONE 未写：在这里被 SIGKILL，
+            # 恢复依据 PUBLISH_COMMIT 幂等前滚（T8 场景 B 依赖此点）。
+            self._crash_hook("after_rename", "after_new_rename")
 
-            self.state["published"][key] = {
-                "dir_rel": dir_rel,
-                "size": size,
-                "manifest": manifest,
-            }
+            # 状态已由 _apply_commit_state 切到结果 B，这里只关闭作业并
+            # 写完成记录；重复执行/恢复都不会再移动或重复记账。
             self.state["jobs"].pop(job_id, None)
             self.state["total_used"] = self._current_total()
             self.journal.append(
@@ -775,6 +1003,12 @@ class Cache:
                     "manifest": manifest,
                 },
             )
+            # 发布已完整生效（DONE 已 fsync）后被强杀：恢复应是空操作，
+            # 反复恢复结果保持稳定。
+            self._crash_hook(
+                "after_done", "after_publish", "publish_done",
+                "after_publish_done", "published",
+            )
             self._maybe_compact()
             return {
                 "key": key,
@@ -783,9 +1017,23 @@ class Cache:
                 "replaced": old is not None,
                 "dir_rel": dir_rel,
             }
-    def _crash_hook(self, point: str) -> None:
-        """测试钩子：BUILDCACHE_CRASH_HOOK=<point> 时模拟 SIGKILL。"""
-        if os.environ.get("BUILDCACHE_CRASH_HOOK") == point:
+
+    def _execute_txn_move(self, mv: Dict[str, Any]) -> None:
+        """执行提交计划中的一次整组 rename，并同步读取固定指针标记。
+
+        状态（published/trash/pins）已在提交点由 ``_apply_commit_state``
+        切换，这里只负责文件系统与 pin 标记文件，保证崩溃后可重入。
+        """
+        src = self._abs(mv["from_rel"])
+        dst = self._abs(mv["to_rel"])
+        if not os.path.isdir(dst):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.replace(src, dst)
+        self._sync_pin_marker(mv["key"], mv["to_rel"])
+
+    def _crash_hook(self, *points: str) -> None:
+        """测试钩子：BUILDCACHE_CRASH_HOOK 命中任一推进点时模拟 SIGKILL。"""
+        if os.environ.get("BUILDCACHE_CRASH_HOOK") in points:
             os._exit(137)
 
     # ------------------------------------------------------------------- 读取
@@ -796,6 +1044,7 @@ class Cache:
         校验失败按未命中处理并立即释放固定。
         """
         with self._locked():
+            self._converge_pending_committed()
             entry = self.state["published"].get(key)
             if entry is None:
                 raise KeyNotFound(f"未命中: {key}")
@@ -972,7 +1221,9 @@ class Cache:
                 "total_used": st["total_used"],
                 "total_free": self.config.total_quota - st["total_used"],
                 "published_used": self._published_used(),
-                "staging_used": sum(j["size"] for j in st["jobs"].values()),
+                "staging_used": sum(
+                    self._job_bytes(j) for j in st["jobs"].values()
+                ),
                 "trash_used": sum(e["size"] for e in st["trash"].values()),
                 "jobs": [
                     {
@@ -1102,10 +1353,19 @@ class Cache:
         job["files"] = [f for f in job["files"] if f["name"] != name]
         job["files"].append({"name": name, "size": size, "sha256": digest})
 
+    def _job_bytes(self, job: Dict[str, Any]) -> int:
+        """作业正文计入总额度的字节数。
+
+        已提交（PUBLISH_COMMIT 已落日志）的发布事务中，新组正文已由
+        published 条目代表、被回收旧组已由 trash 条目代表，作业自身的
+        暂存尺寸不能再计一次（物理上是同一份文件）。
+        """
+        return 0 if job.get("commit") else job["size"]
+
     def _current_total(self) -> int:
         st = self.state
         return (
-            sum(j["size"] for j in st["jobs"].values())
+            sum(self._job_bytes(j) for j in st["jobs"].values())
             + sum(e["size"] for e in st["published"].values())
             + sum(e["size"] for e in st["trash"].values())
         )

@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 from buildcache import Cache, IntegrityError, KeyNotFound, QuotaExceeded
 from buildcache.core import LEASE_TTL
 from buildcache.journal import Journal
+from buildcache.util import read_json
 from tests.fixtures import build_group, group_size, manifest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -90,6 +91,21 @@ def _retry_fetch(root: str, key: str, group: str, result_path: str) -> bool:
     return wait_result(result_path).get("outcome") == "hit"
 
 
+def child_fetch(root: str, key: str, group: str, result_path: str,
+                timeout: float = 20.0) -> Dict[str, Any]:
+    """跑一个一次性多进程 fetch 子进程并返回结果 JSON（子进程内逐字节校验）。"""
+    proc = spawn_child("fetch", root, key, group, result_path)
+    proc.wait(timeout=timeout)
+    if proc.returncode != 0:
+        stderr = ""
+        try:
+            stderr = proc.stderr.read()[-800:] if proc.stderr else ""
+        except Exception:
+            pass
+        return {"outcome": "error", "returncode": proc.returncode, "stderr": stderr}
+    return wait_result(result_path)
+
+
 class Suite:
     def __init__(self) -> None:
         self.passed = 0
@@ -116,6 +132,12 @@ class Suite:
             ("T9 恢复开销不随健康已发布组增长", self.t9_recovery_cost),
             ("T10 CLI 端到端与退出码", self.t10_cli),
             ("T11 多进程混合读写与同键重发布", self.t11_mixed_concurrency),
+            ("T12 搬走旧组后强杀：原子前滚、旧读者、反复恢复与额度释放",
+             self.t12_old_move_crash),
+            ("T13 发布生效后强杀与恢复顺序：反复恢复不覆盖后来发布",
+             self.t13_recovery_order),
+            ("T14 满总额度 LRU 发布、不足保留全部旧结果与同键回滚旧状态",
+             self.t14_quota_and_same_key_rollback),
         ]
         for name, fn in cases:
             self.current = name
@@ -743,6 +765,486 @@ class Suite:
             st = cache.status()
             self.check(not st["jobs"] and not st["pins"],
                        "全部进程结束后无作业/固定泄漏")
+
+    # ------------------------------------------------------------------ T12
+    def t12_old_move_crash(self) -> None:
+        """标题场景：发布把同键旧组搬走后被 SIGKILL。
+
+        要求：恢复后首次读写只能看到“完整新组 + 本次全部回收”；反复恢复
+        幂等；崩溃前已打开旧组的多进程读者随固定进入 trash 仍能读完；
+        固定中的待清理组跳过物理删除，总额度在正文真正清理后才释放。
+        """
+        root = self.cache_dir("t12")
+        work = self.cache_dir("t12-work")
+        # 配额规划（逐项核算）：
+        #   初始已发布 k-main=gamma(2048, 旧组 O)、k-victim=beta(4096)、
+        #   k-keep=delta(5632)，合计 11776 <= published_quota=12288；
+        #   崩溃发布用 alpha(6144, 新组 N) 替换 gamma：
+        #   projected = 11776 - 2048 + 6144 = 15872 > 12288；
+        #   LRU 候选排除发布键 k-main，最旧的 k-victim=beta(4096) 回收后
+        #   projected = 11776 <= 12288，故本次回收计划恰为 [k-victim]，
+        #   同键旧组 gamma 作为 replace_old 一并进入 trash。
+        pub_quota = ALPHA + BETA + GAMMA  # 12288
+        Cache.init_cache(root, total_quota=200_000, published_quota=pub_quota)
+        with Cache.open(root) as cache:
+            for key, gid in (("k-main", "gamma"),
+                             ("k-victim", "beta"),
+                             ("k-keep", "delta")):
+                job = cache.begin(key)
+                for art in build_group(gid):
+                    cache.put(job, art.name, art.data)
+                cache.publish(job)
+                time.sleep(0.03)  # 稳定 LRU 时间戳顺序
+
+        # 崩溃前就打开 k-main 旧组（gamma）的多进程读者，持有读取固定
+        gate = os.path.join(work, "reader-release")
+        pin_res = os.path.join(work, "pin.json")
+        reader = spawn_child("slow-fetch", root, "k-main", "gamma",
+                             pin_res, gate)
+        pin_info = wait_result(pin_res)
+        self.check(bool(pin_info.get("pin_id")), "T12 旧组读者建立读取固定")
+        self.check(pin_info.get("first_artifact") == "target/gamma.bin",
+                   f"T12 旧读者首个正文为 gamma.bin: "
+                   f"{pin_info.get('first_artifact')}")
+        old_sha = pin_info.get("first_bytes_sha")
+
+        # 崩溃发布：钩子精确落在“同键旧组已搬走、完整新组尚未改名”
+        crash_res = os.path.join(work, "crash.json")
+        crash = spawn_child(
+            "publish-crash", root, "k-main", "alpha", crash_res,
+            "--job-id", "t12-j1", "--hook", "after_old_move",
+            env={"BUILDCACHE_CRASH_HOOK": "after_old_move"},
+        )
+        crash.wait(timeout=20)
+        self.check(crash.returncode == 137,
+                   f"T12 发布进程在搬走旧组后被 SIGKILL"
+                   f"（rc={crash.returncode}）")
+
+        # 崩溃现场：完整新组还在 staging；published 只剩未选中的 k-keep；
+        # trash 恰有两个目录（LRU 候选 beta + 同键旧组 gamma）
+        self.check(os.path.isdir(os.path.join(root, "staging", "t12-j1")),
+                   "T12 崩溃瞬间完整新组仍在 staging")
+        pub_now = sorted(os.listdir(os.path.join(root, "published")))
+        self.check(len(pub_now) == 1 and pub_now[0].startswith("k-keep"),
+                   f"T12 崩溃瞬间 published 仅余未选中组: {pub_now}")
+        trash_now = sorted(os.listdir(os.path.join(root, "trash")))
+        self.check(len(trash_now) == 2,
+                   f"T12 崩溃瞬间 trash 已有全部回收目录: {trash_now}")
+
+        # 第一次恢复：确定性前滚到“完整新组 + 全部回收”
+        report = Cache.recover(root)
+        resolved = report["publishing_resolved"]
+        self.check(
+            any(x.get("job_id") == "t12-j1"
+                and x.get("outcome") == "rolled_forward" for x in resolved),
+            f"T12 恢复前滚完整事务: {resolved}",
+        )
+        # 反复恢复：同一事务不得被二次处理
+        rep2 = Cache.recover(root)
+        rep3 = Cache.recover(root)
+        self.check(rep2["publishing_resolved"] == []
+                   and rep3["publishing_resolved"] == [],
+                   "T12 反复恢复幂等，不重复收尾/记账")
+
+        with Cache.open(root) as cache:
+            st = cache.status()
+            sizes = {g["key"]: g["size"] for g in st["groups"]}
+            self.check(sizes == {"k-main": ALPHA, "k-keep": DELTA},
+                       f"T12 恢复后读取可见性=完整新组+未选中组: {sizes}")
+            self.check(st["published_used"] == ALPHA + DELTA,
+                       f"T12 已发布额度对账 {st['published_used']}")
+            self.check(st["trash_groups"] == 2
+                       and st["trash_used"] == BETA + GAMMA,
+                       f"T12 待清理=本次全部回收(beta+gamma): "
+                       f"{st['trash_groups']}组/{st['trash_used']}B")
+            self.check(st["total_used"] == ALPHA + DELTA + BETA + GAMMA,
+                       f"T12 总额度（暂存+已发布+待清理）对账 "
+                       f"{st['total_used']}")
+            self.check(not st["jobs"], "T12 发布作业已收尾无残留")
+            trash_keys = {e["orig_key"]: e["size"]
+                          for e in cache.state["trash"].values()}
+            self.check(trash_keys == {"k-victim": BETA, "k-main": GAMMA},
+                       f"T12 trash 条目键/尺寸与回收计划一一对应: {trash_keys}")
+            for entry in cache.state["trash"].values():
+                mpath = os.path.join(root, entry["dir_rel"], "manifest.json")
+                self.check(os.path.isfile(mpath),
+                           f"T12 待清理组清单随目录完整: {entry['dir_rel']}")
+
+        # 中断后首次读写（全新多进程）只能看到结果 B
+        r_new = child_fetch(root, "k-main", "alpha",
+                            os.path.join(work, "fetch-new.json"))
+        self.check(r_new.get("outcome") == "hit",
+                   f"T12 恢复后新组逐字节可读: {r_new.get('outcome')} "
+                   f"{r_new.get('error', '')}")
+        r_vic = child_fetch(root, "k-victim", "beta",
+                            os.path.join(work, "fetch-victim.json"))
+        self.check(r_vic.get("outcome") == "miss",
+                   "T12 本次选中的 LRU 回收已生效，k-victim 未命中")
+        r_keep = child_fetch(root, "k-keep", "delta",
+                             os.path.join(work, "fetch-keep.json"))
+        self.check(r_keep.get("outcome") == "hit",
+                   "T12 未选中的 k-keep 不受影响")
+
+        # 旧读者仍持有固定时执行清理：未固定的 k-victim 正文被物理删除，
+        # 读者固定的 k-main 旧 gamma 组必须跳过
+        with Cache.open(root) as cache:
+            purged = cache.purge_trash()
+            st = cache.status()
+            self.check(len(purged) == 1 and st["trash_groups"] == 1
+                       and st["trash_used"] == GAMMA,
+                       f"T12 固定保护下仅清理未固定回收组: "
+                       f"purged={len(purged)} trash={st['trash_groups']}/"
+                       f"{st['trash_used']}")
+            self.check(st["total_used"] == ALPHA + DELTA + GAMMA,
+                       f"T12 总额度在 beta 正文实际清理后才释放: "
+                       f"total={st['total_used']}")
+            kept = next(iter(cache.state["trash"].values()))
+            self.check(kept["orig_key"] == "k-main" and kept["size"] == GAMMA,
+                       "T12 保留的待清理正文正是旧读者固定的同键旧组")
+            kept_manifest = read_json(
+                os.path.join(root, kept["dir_rel"], "manifest.json")
+            )
+            self.check(kept_manifest["key"] == "k-main"
+                       and kept_manifest["files"][0]["name"]
+                       == "target/gamma.bin",
+                       "T12 保留正文清单与旧读者所持组一致")
+
+        # 放行旧读者：它在替换/清理之后再次读取，必须仍读到完整 gamma
+        touch(gate)
+        reader.wait(timeout=15)
+        final_pin = wait_result(pin_res)
+        self.check(final_pin.get("reread_ok") is True,
+                   "T12 已打开旧组的读者在替换和清理期间始终能读完")
+        self.check(final_pin.get("first_bytes_sha") == old_sha,
+                   "T12 旧读者重读校验和与崩溃前一致")
+
+        # 固定释放后，剩余旧组正文才被物理清理，总额度随之降到已发布量
+        with Cache.open(root) as cache:
+            purged2 = cache.purge_trash()
+            st = cache.status()
+            self.check(len(purged2) == 1 and st["trash_groups"] == 0,
+                       f"T12 读者关闭后旧组正文被清理: purged={len(purged2)}")
+            self.check(st["total_used"] == ALPHA + DELTA
+                       and st["published_used"] == ALPHA + DELTA,
+                       f"T12 全部正文清理后总额度=已发布额度: "
+                       f"total={st['total_used']}")
+        Cache.recover(root)  # 清理后再恢复一次，报告仍应稳定
+        r_final = child_fetch(root, "k-main", "alpha",
+                              os.path.join(work, "fetch-final.json"))
+        self.check(r_final.get("outcome") == "hit",
+                   "T12 清理与反复恢复后当前新组依旧完整可读")
+
+    # ------------------------------------------------------------------ T13
+    def t13_recovery_order(self) -> None:
+        """恢复顺序与反复恢复不得覆盖/撤掉后来成功的同键发布。
+
+        覆盖两个强制结束点：
+        A. 发布完全生效（PUBLISH_DONE 后钩子）被强杀 -> 恢复为空操作，
+           之后的同键成功发布在反复恢复后仍是最新版本；
+        B. 搬走旧组后被强杀，且不先恢复就由另一个多进程发布同键新版本
+           （其首次 Cache.open 触发收敛）-> 之后反复恢复不得回滚/覆盖
+           这个后来成功的发布（旧实现的核心丢键/撤发布缺陷）。
+        """
+        pub_quota = ALPHA + BETA + GAMMA  # 12288，规划同 T12
+
+        # ---- A：发布生效后强杀 ----
+        root = self.cache_dir("t13")
+        work = self.cache_dir("t13-work")
+        Cache.init_cache(root, total_quota=200_000, published_quota=pub_quota)
+        with Cache.open(root) as cache:
+            for key, gid in (("k-main", "gamma"),
+                             ("k-victim", "beta"),
+                             ("k-keep", "delta")):
+                job = cache.begin(key)
+                for art in build_group(gid):
+                    cache.put(job, art.name, art.data)
+                cache.publish(job)
+                time.sleep(0.03)
+
+        crash_a = spawn_child(
+            "publish-crash", root, "k-main", "alpha",
+            os.path.join(work, "a-crash.json"),
+            "--job-id", "t13a-j1", "--hook", "after_done",
+            env={"BUILDCACHE_CRASH_HOOK": "after_done"},
+        )
+        crash_a.wait(timeout=20)
+        self.check(crash_a.returncode == 137,
+                   f"T13-A 发布生效后进程被 SIGKILL（rc={crash_a.returncode}）")
+        rep = {}
+        for _ in range(3):
+            rep = Cache.recover(root)
+        self.check(rep["publishing_resolved"] == [],
+                   "T13-A 已完整生效的发布无需恢复，反复恢复报告为空")
+        with Cache.open(root) as cache:
+            st = cache.status()
+            sizes = {g["key"]: g["size"] for g in st["groups"]}
+            self.check(sizes == {"k-main": ALPHA, "k-keep": DELTA},
+                       f"T13-A 生效结果保留: {sizes}")
+            self.check(st["trash_groups"] == 2
+                       and st["trash_used"] == BETA + GAMMA,
+                       f"T13-A 回收结果保留: {st['trash_groups']}/"
+                       f"{st['trash_used']}")
+        self.check(child_fetch(root, "k-main", "alpha",
+                               os.path.join(work, "a-fetch-new.json")
+                               ).get("outcome") == "hit",
+                   "T13-A 生效后强杀的新组可读")
+        self.check(child_fetch(root, "k-victim", "beta",
+                               os.path.join(work, "a-fetch-victim.json")
+                               ).get("outcome") == "miss",
+                   "T13-A 同事务回收的 k-victim 保持未命中")
+
+        # 后来的同键成功发布 J2（beta 内容，与 J1 的 alpha 可区分）
+        j2_res = os.path.join(work, "a-j2.json")
+        j2 = spawn_child("stage-full", root, "k-main", "beta", j2_res)
+        j2.wait(timeout=20)
+        j2_result = wait_result(j2_res)
+        self.check(j2_result.get("outcome") == "published",
+                   f"T13-A 后来的同键发布成功: {j2_result.get('outcome')} "
+                   f"{j2_result.get('error', '')}")
+        Cache.recover(root)
+        Cache.recover(root)
+        fr = child_fetch(root, "k-main", "beta",
+                         os.path.join(work, "a-fetch-j2.json"))
+        self.check(fr.get("outcome") == "hit",
+                   "T13-A 反复恢复后后来的同键发布仍可读（未被陈旧恢复覆盖）")
+        with Cache.open(root) as cache:
+            st = cache.status()
+            sizes = {g["key"]: g["size"] for g in st["groups"]}
+            self.check(sizes == {"k-main": BETA, "k-keep": DELTA},
+                       f"T13-A 最新发布拥有同键: {sizes}")
+            # trash: k-victim beta + J1 旧 gamma + J1 新 alpha（被 J2 替换）
+            self.check(st["trash_groups"] == 3
+                       and st["trash_used"] == BETA + GAMMA + ALPHA,
+                       f"T13-A 已发布/待清理口径对得上: "
+                       f"{st['trash_groups']}组/{st['trash_used']}B")
+            self.check(st["total_used"] == BETA + DELTA + BETA + GAMMA + ALPHA,
+                       f"T13-A 总额度对账 {st['total_used']}")
+            self.check(not st["jobs"] and not st["pins"],
+                       "T13-A 无作业/固定泄漏")
+
+        # ---- B：旧组搬走后崩溃，恢复前先发生后来的同键发布 ----
+        root_b = self.cache_dir("t13b")
+        work_b = self.cache_dir("t13b-work")
+        Cache.init_cache(root_b, total_quota=200_000,
+                         published_quota=pub_quota)
+        with Cache.open(root_b) as cache:
+            for key, gid in (("k-main", "gamma"),
+                             ("k-victim", "beta"),
+                             ("k-keep", "delta")):
+                job = cache.begin(key)
+                for art in build_group(gid):
+                    cache.put(job, art.name, art.data)
+                cache.publish(job)
+                time.sleep(0.03)
+
+        crash_b = spawn_child(
+            "publish-crash", root_b, "k-main", "alpha",
+            os.path.join(work_b, "b-crash.json"),
+            "--job-id", "t13b-j1", "--hook", "after_old_move",
+            env={"BUILDCACHE_CRASH_HOOK": "after_old_move"},
+        )
+        crash_b.wait(timeout=20)
+        self.check(crash_b.returncode == 137,
+                   f"T13-B 旧组搬走后强杀（rc={crash_b.returncode}）")
+
+        # 不调用父进程恢复：J2 是独立多进程发布，其首次 Cache.open 的
+        # 恢复对账会把 J1 事务幂等收敛，然后再发布同键新版本（delta）。
+        jb_res = os.path.join(work_b, "b-j2.json")
+        jb = spawn_child("stage-full", root_b, "k-main", "delta", jb_res)
+        jb.wait(timeout=20)
+        jb_result = wait_result(jb_res)
+        self.check(jb_result.get("outcome") == "published",
+                   f"T13-B 崩溃后后来的同键发布成功（说明收敛未破坏现场）: "
+                   f"{jb_result.get('outcome')} {jb_result.get('error', '')}")
+
+        rep_b1 = Cache.recover(root_b)
+        rep_b2 = Cache.recover(root_b)
+        self.check(rep_b1["publishing_resolved"] == []
+                   and rep_b2["publishing_resolved"] == [],
+                   "T13-B 后续反复恢复不再触及已被 J2 越过的陈旧事务")
+        fr_b = child_fetch(root_b, "k-main", "delta",
+                           os.path.join(work_b, "b-fetch-j2.json"))
+        self.check(fr_b.get("outcome") == "hit",
+                   "T13-B 后来成功的同键发布在反复恢复后完整可读")
+        with Cache.open(root_b) as cache:
+            st = cache.status()
+            sizes = {g["key"]: g["size"] for g in st["groups"]}
+            self.check(sizes == {"k-main": DELTA, "k-keep": DELTA},
+                       f"T13-B 同键可见者是后来的 J2(delta): {sizes}")
+            # trash: k-victim beta + J1 旧 gamma + J1 新 alpha（被 J2 替换）
+            self.check(st["trash_groups"] == 3
+                       and st["trash_used"] == BETA + GAMMA + ALPHA,
+                       f"T13-B 回收与替换账目一致: "
+                       f"{st['trash_groups']}组/{st['trash_used']}B")
+            self.check(st["total_used"]
+                       == DELTA + DELTA + BETA + GAMMA + ALPHA,
+                       f"T13-B 总额度对账 {st['total_used']}")
+            self.check(not st["jobs"] and not st["pins"],
+                       "T13-B 无作业/固定泄漏")
+
+    # ------------------------------------------------------------------ T14
+    def t14_quota_and_same_key_rollback(self) -> None:
+        """两级额度的崩溃/失败边界 + 同键发布提交点前崩溃保留完整旧状态。"""
+        # ---- C：总额度恰好占满，完整暂存组凭原有 LRU 规则腾出已发布额度 ----
+        root = self.cache_dir("t14")
+        total_quota = ALPHA + BETA + GAMMA + DELTA  # 17920
+        pub_quota = BETA * 2                          # 8192
+        Cache.init_cache(root, total_quota=total_quota,
+                         published_quota=pub_quota)
+        with Cache.open(root) as cache:
+            job = cache.begin("k-a")
+            for art in build_group("alpha"):
+                cache.put(job, art.name, art.data)
+            cache.publish(job)  # alpha 6144 <= 8192
+
+            job = cache.begin("k-b")
+            for art in build_group("beta"):
+                cache.put(job, art.name, art.data)
+            info_b = cache.publish(job)  # 10240 > 8192 -> 回收 k-a
+            self.check(info_b["evicted"] == ["k-a"],
+                       f"T14-C 发布 k-b 时按 LRU 回收 k-a: {info_b['evicted']}")
+
+            job = cache.begin("k-c")
+            for art in build_group("gamma"):
+                cache.put(job, art.name, art.data)
+            cache.publish(job)  # published 6144，无需回收
+
+            # 完整暂存 delta（5632），每一次 put 都卡在总额度内，
+            # 暂存完成时 total_used 恰好 == total_quota（总额度满）
+            job = cache.begin("k-d")
+            for art in build_group("delta"):
+                cache.put(job, art.name, art.data)
+            st = cache.status()
+            self.check(st["total_used"] == total_quota
+                       and st["total_free"] == 0,
+                       f"T14-C 发布前总额度已满: {st['total_used']}/"
+                       f"{total_quota}")
+
+            info = cache.publish(job)
+            self.check(info["evicted"] == ["k-b"],
+                       f"T14-C 满总额度下按原有 LRU 回收 k-b 后完整组发布: "
+                       f"{info['evicted']}")
+            st = cache.status()
+            self.check(st["total_used"] == total_quota,
+                       "T14-C 发布只做移动不增总量，总额度保持满")
+            self.check(st["published_used"] == GAMMA + DELTA,
+                       f"T14-C 已发布额度={GAMMA + DELTA}: "
+                       f"{st['published_used']}")
+            self.check(st["trash_used"] == ALPHA + BETA,
+                       f"T14-C 待清理额度={ALPHA + BETA}: {st['trash_used']}")
+            with cache.fetch("k-d") as reader:
+                self.check(reader.read("target/delta.bin")
+                           == build_group("delta")[0].data,
+                           "T14-C 满额发布的完整新组逐字节可读")
+            try:
+                cache.fetch("k-b")
+                raise AssertionError("k-b 应已被 LRU 回收")
+            except KeyNotFound:
+                self.check(True, "T14-C LRU 回收组 k-b 读取未命中")
+            with cache.fetch("k-c") as reader:
+                self.check(reader.read("target/gamma.bin")
+                           == build_group("gamma")[0].data,
+                           "T14-C 未选中的 k-c 照常完整可读")
+
+        # ---- D：可回收组全部被读取固定 -> 空间不足，所有旧结果原样保留 ----
+        root_d = self.cache_dir("t14d")
+        work_d = self.cache_dir("t14d-work")
+        Cache.init_cache(root_d, total_quota=200_000,
+                          published_quota=ALPHA)  # 恰好容纳 k-pin=alpha
+        with Cache.open(root_d) as cache:
+            job = cache.begin("k-pin")
+            for art in build_group("alpha"):
+                cache.put(job, art.name, art.data)
+            cache.publish(job)
+
+        gate_d = os.path.join(work_d, "pin-release")
+        pin_res_d = os.path.join(work_d, "pin.json")
+        holder = spawn_child("slow-fetch", root_d, "k-pin", "alpha",
+                             pin_res_d, gate_d)
+        pin_info_d = wait_result(pin_res_d)
+        self.check(bool(pin_info_d.get("pin_id")), "T14-D 固定读者已建立")
+        try:
+            with Cache.open(root_d) as cache:
+                job = cache.begin("k-new")
+                for art in build_group("beta"):
+                    cache.put(job, art.name, art.data)
+                pub_before = sorted(os.listdir(
+                    os.path.join(root_d, "published")))
+                trash_before = os.listdir(os.path.join(root_d, "trash"))
+                raised = False
+                try:
+                    cache.publish(job)
+                except QuotaExceeded:
+                    raised = True
+                self.check(raised,
+                           "T14-D 可回收组均在固定中 -> QuotaExceeded")
+                pub_after = sorted(os.listdir(
+                    os.path.join(root_d, "published")))
+                trash_after = os.listdir(os.path.join(root_d, "trash"))
+                self.check(pub_before == pub_after
+                           and trash_before == trash_after == [],
+                           "T14-D 额度不足失败不移动/删除任何现有组")
+                with cache.fetch("k-pin") as reader:
+                    self.check(reader.read("target/app.bin")
+                               == build_group("alpha")[0].data,
+                               "T14-D 失败后被固定的旧组仍完整可读")
+                try:
+                    cache.fetch("k-new")
+                    raise AssertionError("失败作业的暂存不应可读")
+                except KeyNotFound:
+                    self.check(True, "T14-D 失败作业暂存对外不可见")
+                cache.abandon(job)
+        finally:
+            touch(gate_d)
+            holder.wait(timeout=15)
+        final_d = wait_result(pin_res_d)
+        self.check(final_d.get("reread_ok") is True,
+                   "T14-D 固定读者在失败发布期间始终可读")
+
+        # ---- E：同键发布在提交点之前（旧组尚未搬走）被强杀 -> 完整旧状态 ----
+        root_e = self.cache_dir("t14e")
+        work_e = self.cache_dir("t14e-work")
+        Cache.init_cache(root_e, total_quota=200_000,
+                         published_quota=200_000)
+        with Cache.open(root_e) as cache:
+            job = cache.begin("k-old")
+            for art in build_group("alpha"):
+                cache.put(job, art.name, art.data)
+            cache.publish(job)
+        crash_e = spawn_child(
+            "publish-crash", root_e, "k-old", "beta",
+            os.path.join(work_e, "crash.json"),
+            "--job-id", "t14e-j1", "--hook", "before_rename",
+            env={"BUILDCACHE_CRASH_HOOK": "before_rename"},
+        )
+        crash_e.wait(timeout=15)
+        self.check(crash_e.returncode == 137,
+                   f"T14-E 提交点前强杀（rc={crash_e.returncode}）")
+        wait_lease_expiry()
+        rep_e = Cache.recover(root_e)
+        self.check(
+            any(x.get("job_id") == "t14e-j1"
+                and x.get("outcome") == "rolled_back"
+                for x in rep_e["publishing_resolved"]),
+            f"T14-E 确定性回滚到完整旧状态: {rep_e['publishing_resolved']}",
+        )
+        fr_old = child_fetch(root_e, "k-old", "alpha",
+                             os.path.join(work_e, "fetch-old.json"))
+        self.check(fr_old.get("outcome") == "hit",
+                   "T14-E 回滚后同键旧组（alpha）逐字节可读")
+        with Cache.open(root_e) as cache:
+            st = cache.status()
+            self.check(st["trash_groups"] == 0 and not st["jobs"],
+                       "T14-E 回滚后无 trash/作业残留")
+        with Cache.open(root_e) as cache:
+            job = cache.begin("k-old")
+            for art in build_group("beta"):
+                cache.put(job, art.name, art.data)
+            cache.publish(job)
+        fr_new = child_fetch(root_e, "k-old", "beta",
+                             os.path.join(work_e, "fetch-new.json"))
+        self.check(fr_new.get("outcome") == "hit",
+                   "T14-E 回滚后同键可重新发布新版本并读取")
 
 
 def main() -> int:

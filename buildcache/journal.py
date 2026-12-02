@@ -23,6 +23,11 @@ JOB_ABANDON = "job_abandon"
 PUT_BEGIN = "put_begin"
 PUT_DONE = "put_done"
 PUBLISH_BEGIN = "publish_begin"
+# PUBLISH_COMMIT 是发布事务的原子提交点：载荷携带“完整新组 + 本次选中的
+# 全部回收（含预分配的 trash id 与源/目标路径）”。该记录 fsync 后，
+# 事务的逻辑结果就唯一确定为“新组与全部回收一起生效”，恢复只需把文件系统
+# 幂等地收敛到该结果，不再靠探测目录猜前滚/回滚。
+PUBLISH_COMMIT = "publish_commit"
 PUBLISH_DONE = "publish_done"
 EVICT = "evict"
 TRASH_PURGE = "trash_purge"
@@ -76,10 +81,56 @@ class Journal:
         if not segments:
             raise FileNotFoundError("journal segments missing")
         self.epoch = max(int(name.split("-")[1].split(".")[0]) for name in segments)
+        self._repair_torn_tail(self.segment_path(self.epoch))
+        # 压缩可能在“新快照段已写、current 链接尚未切换”时被强杀：
+        # 最新快照在 max epoch 段里，把链接重新指过去，保证恢复后的追加
+        # 落在含最新快照的段（否则新记录会落在被新快照重置的旧段尾部）。
+        try:
+            target = os.readlink(self.current_link)
+            if not os.path.isabs(target):
+                target = os.path.join(self.dir, target)
+            if os.path.normpath(target) != os.path.normpath(
+                self.segment_path(self.epoch)
+            ):
+                self._switch_link(self.epoch)
+        except OSError:
+            self._switch_link(self.epoch)
         last_seq = 0
         for rec in self.iter_records():
             last_seq = max(last_seq, rec.get("seq", 0))
         self.seq = last_seq
+
+    @staticmethod
+    def _repair_torn_tail(path: str) -> None:
+        """截断/补全被 SIGKILL 撕裂的末尾追加记录。
+
+        追加是“写一行 + flush + fsync”，若进程在写盘中途被强杀，段尾可能
+        留下半条 JSON（且没有换行）。不修复的话，下一条追加会与残行拼成
+        无法解析的一行，导致之后的记录全部重放失败。完整的末行（含换行）
+        不受影响。
+        """
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read()
+        except FileNotFoundError:
+            return
+        if not data or data.endswith(b"\n"):
+            return
+        last_nl = data.rfind(b"\n")
+        tail = data[last_nl + 1:]
+        valid = False
+        try:
+            json.loads(tail.decode("utf-8"))
+            valid = True
+        except (ValueError, UnicodeDecodeError):
+            valid = False
+        with open(path, "r+b") as fh:
+            if valid:
+                fh.write(b"\n")
+            else:
+                fh.truncate(last_nl + 1)
+            fh.flush()
+            os.fsync(fh.fileno())
 
     # ------------------------------------------------------------------ 写入
     def append(self, op: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -119,8 +170,14 @@ class Journal:
             with open(path, "r", encoding="utf-8") as fh:
                 for line in fh:
                     line = line.strip()
-                    if line:
+                    if not line:
+                        continue
+                    try:
                         yield json.loads(line)
+                    except json.JSONDecodeError:
+                        # 撕裂的尾部记录（open_existing 通常已修复）：
+                        # 其后不可能再有完整记录，停止重放本段。
+                        return
 
     def latest_snapshot(self) -> Optional[Dict[str, Any]]:
         """找到最新快照及其之后的全部记录。"""

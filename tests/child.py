@@ -229,7 +229,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("result")
     sp.add_argument("--job-id", required=True)
     sp.add_argument("--hook", default="before_rename",
-                    choices=["before_rename", "after_rename"])
+                    choices=["before_rename", "before_commit", "before_move",
+                             "after_commit", "commit_done",
+                             "after_old_move", "after_old_moved",
+                             "after_move_old", "old_group_moved",
+                             "after_replace_old",
+                             "after_rename", "after_new_rename",
+                             "after_done", "after_publish", "publish_done",
+                             "after_publish_done", "published"])
     sp.set_defaults(func=cmd_publish_crash)
 
     sp = sub.add_parser("fetch")
